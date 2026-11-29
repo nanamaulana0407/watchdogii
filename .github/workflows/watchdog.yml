@@ -1,0 +1,55 @@
+name: Railway Multi-Account Failover Watchdog
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'requirements.txt'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Setup Node.js for Railway CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Railway CLI Globally
+        run: npm install -g @railway/cli
+
+      - name: Run Failover Watchdog
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          RAILWAY_DOMAIN_1: ${{ secrets.RAILWAY_DOMAIN_1 }}
+          RAILWAY_DOMAIN_2: ${{ secrets.RAILWAY_DOMAIN_2 }}
+          RAILWAY_DOMAIN_3: ${{ secrets.RAILWAY_DOMAIN_3 }}
+          RAILWAY_DOMAIN_4: ${{ secrets.RAILWAY_DOMAIN_4 }}
+          RAILWAY_DOMAIN_5: ${{ secrets.RAILWAY_DOMAIN_5 }}
+          RAILWAY_DOMAIN_6: ${{ secrets.RAILWAY_DOMAIN_6 }}
+          RAILWAY_TOKEN_1: ${{ secrets.RAILWAY_TOKEN_1 }}
+          RAILWAY_TOKEN_2: ${{ secrets.RAILWAY_TOKEN_2 }}
+          RAILWAY_TOKEN_3: ${{ secrets.RAILWAY_TOKEN_3 }}
+          RAILWAY_TOKEN_4: ${{ secrets.RAILWAY_TOKEN_4 }}
+          RAILWAY_TOKEN_5: ${{ secrets.RAILWAY_TOKEN_5 }}
+          RAILWAY_TOKEN_6: ${{ secrets.RAILWAY_TOKEN_6 }}
+          DISCORD_FAILOVER_WEBHOOK: ${{ secrets.DISCORD_FAILOVER_WEBHOOK }}
+          BACKUP_WEBHOOK_URL: ${{ secrets.BACKUP_WEBHOOK_URL }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python failover_watchdog.py

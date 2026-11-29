@@ -1,0 +1,611 @@
+import datetime
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from typing import Optional, Dict, Any, List, Tuple
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
+log = logging.getLogger("FailoverWatchdog")
+
+def get_mongo_collection():
+    mongo_uri = os.getenv("MONGODB_URI")
+    if not mongo_uri:
+        log.error("MONGODB_URI environment variable not found.")
+        return None
+    try:
+        from pymongo import MongoClient
+        client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+        db = client["reSwan"]
+        return db["cluster_control"]
+    except Exception as e:
+        log.error(f"Failed to connect to MongoDB Atlas: {e}")
+        return None
+
+def normalize_domain(domain_raw: str) -> str:
+    cleaned = domain_raw.strip()
+    if cleaned.startswith("http://"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("https://"):
+        cleaned = cleaned[8:]
+    cleaned = cleaned.rstrip("/")
+    return f"https://{cleaned}"
+
+def send_discord_webhook(webhook_url: Optional[str], embed_data: Dict[str, Any]):
+    if not webhook_url:
+        return
+    try:
+        payload = {
+            "username": "Railway Failover Watchdog",
+            "avatar_url": "https://raw.githubusercontent.com/railwayapp/brand/master/railway-logo-dark.png",
+            "embeds": [embed_data]
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            webhook_url,
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "FailoverWatchdog/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            log.info(f"Discord webhook notification dispatched (Status {resp.status}).")
+    except Exception as e:
+        log.error(f"Failed to deliver Discord webhook notification: {e}")
+
+def probe_health_endpoint(url: str, timeout: int = 10) -> bool:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Railway-Watchdog-Probe/1.0",
+                "Accept": "application/json"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            if response.status == 200:
+                raw = response.read().decode("utf-8")
+                try:
+                    parsed = json.loads(raw)
+                    return parsed.get("status") == "healthy" or parsed.get("bot") == "online"
+                except Exception:
+                    return "Bot is alive" in raw or "Pong!" in raw
+            return False
+    except Exception as e:
+        log.warning(f"Health probe to {url} failed: {e}")
+        return False
+
+def get_current_commit_sha() -> Optional[str]:
+    sha = os.getenv("GITHUB_SHA")
+    if sha and len(sha) >= 7:
+        return sha
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL)
+        parsed = out.decode("utf-8").strip()
+        if parsed:
+            return parsed
+    except Exception:
+        pass
+    return None
+
+def trigger_railway_graphql_deploy(token: str, commit_sha: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+    endpoint = "https://backboard.railway.app/graphql/v2"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+        "Project-Access-Token": token,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+
+    def execute_query(query_str: str, variables: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        body = {"query": query_str}
+        if variables:
+            body["variables"] = variables
+        try:
+            req = urllib.request.Request(endpoint, data=json.dumps(body).encode("utf-8"), headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status == 200:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw)
+        except Exception as e:
+            log.warning(f"Railway GraphQL request error: {e}")
+        return None
+
+    log.info("Querying Railway project token context via GraphQL...")
+    token_context = execute_query("query { projectToken { projectId environmentId } }")
+    if not token_context or "data" not in token_context or not token_context["data"].get("projectToken"):
+        log.warning("Could not resolve projectToken from provided token via GraphQL.")
+        return False, None
+
+    project_id = token_context["data"]["projectToken"].get("projectId")
+    environment_id = token_context["data"]["projectToken"].get("environmentId")
+    if not project_id or not environment_id:
+        log.warning("Incomplete projectToken context (missing projectId or environmentId).")
+        return False, None
+
+    log.info(f"Resolved Railway Project ID: {project_id}, Environment ID: {environment_id}")
+    services_query = "query getProject($id: String!) { project(id: $id) { services { edges { node { id name } } } } }"
+    project_data = execute_query(services_query, {"id": project_id})
+    if not project_data or "data" not in project_data:
+        log.warning("Failed to retrieve services for project via GraphQL.")
+        return False, None
+
+    edges = project_data.get("data", {}).get("project", {}).get("services", {}).get("edges", [])
+    if not edges:
+        log.warning(f"No services found in Railway Project {project_id}.")
+        return False, None
+
+    service_id = edges[0]["node"].get("id")
+    service_name = edges[0]["node"].get("name", "UnknownService")
+    log.info(f"Targeting Railway Service: {service_name} (ID: {service_id})")
+
+    if commit_sha:
+        log.info(f"Triggering serviceInstanceDeployV2 for commit {commit_sha[:7]}...")
+        mutation_v2 = (
+            "mutation ($serviceId: String!, $environmentId: String!, $commitSha: String!) { "
+            "serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId, commitSha: $commitSha) }"
+        )
+        res_v2 = execute_query(mutation_v2, {
+            "serviceId": service_id,
+            "environmentId": environment_id,
+            "commitSha": commit_sha
+        })
+        if res_v2 and not res_v2.get("errors"):
+            log.info(f"Railway GraphQL deployV2 mutation succeeded for service {service_name}.")
+            return True, service_name
+        log.warning(f"serviceInstanceDeployV2 returned error or unhandled response: {res_v2}")
+
+    log.info("Triggering serviceInstanceDeploy mutation from latest GitHub repo push...")
+    mutation_v1 = (
+        "mutation ($serviceId: String!, $environmentId: String!) { "
+        "serviceInstanceDeploy(serviceId: $serviceId, environmentId: $environmentId) }"
+    )
+    res_v1 = execute_query(mutation_v1, {
+        "serviceId": service_id,
+        "environmentId": environment_id
+    })
+    if res_v1 and not res_v1.get("errors"):
+        log.info(f"Railway GraphQL serviceInstanceDeploy succeeded for service {service_name}.")
+        return True, service_name
+
+    log.warning(f"serviceInstanceDeploy mutation failed: {res_v1}")
+    return False, service_name
+
+def trigger_railway_cli_deploy(account_idx: int, token_val: str, service_name: Optional[str] = None) -> bool:
+    railway_bin = shutil.which("railway")
+    cmd_base = [railway_bin] if railway_bin else ["npx", "@railway/cli"]
+
+    custom_env = os.environ.copy()
+    custom_env["RAILWAY_TOKEN"] = token_val
+
+    service_args = ["--service", service_name] if service_name and service_name != "UnknownService" else []
+
+    log.info(f"Executing CLI deploy fallback for Account {account_idx} (redeploy --from-source)...")
+    try:
+        proc_source = subprocess.run(
+            cmd_base + ["redeploy", "-y", "--from-source"] + service_args,
+            env=custom_env,
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+        if proc_source.returncode == 0:
+            log.info(f"CLI redeploy --from-source succeeded for Account {account_idx}.")
+            return True
+    except Exception as e:
+        log.warning(f"CLI redeploy --from-source encountered error: {e}")
+
+    log.info(f"Executing CLI deploy fallback for Account {account_idx} (standard redeploy)...")
+    try:
+        proc_redeploy = subprocess.run(
+            cmd_base + ["redeploy", "-y"] + service_args,
+            env=custom_env,
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+        if proc_redeploy.returncode == 0:
+            log.info(f"CLI redeploy succeeded for Account {account_idx}.")
+            return True
+    except Exception as e:
+        log.warning(f"CLI standard redeploy encountered error: {e}")
+
+    log.info(f"Executing CLI deploy fallback for Account {account_idx} (up --detach)...")
+    try:
+        proc_up = subprocess.run(
+            cmd_base + ["up", "--detach", "-y"] + service_args,
+            env=custom_env,
+            capture_output=True,
+            text=True,
+            timeout=180
+        )
+        if proc_up.returncode == 0:
+            log.info(f"CLI up --detach succeeded for Account {account_idx}.")
+            return True
+        log.error(f"CLI up --detach failed (code {proc_up.returncode}): {proc_up.stderr.strip()}")
+    except Exception as e:
+        log.error(f"CLI up --detach encountered error: {e}")
+
+    return False
+
+def trigger_account_deployment(account_idx: int) -> bool:
+    token_key = f"RAILWAY_TOKEN_{account_idx}"
+    token_val = os.getenv(token_key)
+    if not token_val:
+        log.error(f"Cannot deploy Account {account_idx}: {token_key} is missing in environment.")
+        return False
+
+    commit_sha = get_current_commit_sha()
+    log.info(f"Commencing deployment sequence for Account {account_idx} (Commit: {commit_sha[:7] if commit_sha else 'HEAD'})...")
+
+    deploy_ok, resolved_service_name = trigger_railway_graphql_deploy(token_val, commit_sha)
+    if deploy_ok:
+        return True
+
+    log.info(f"Railway Public GraphQL API trigger failed or unavailable. Falling back to Railway CLI for Account {account_idx}...")
+    return trigger_railway_cli_deploy(account_idx, token_val, resolved_service_name)
+
+def stop_account_deployment(account_idx: int) -> bool:
+    token_key = f"RAILWAY_TOKEN_{account_idx}"
+    token_val = os.getenv(token_key)
+    if not token_val:
+        return False
+
+    log.info(f"Initiating remote stop sequence for inactive Account {account_idx} to conserve Railway credits...")
+    endpoint = "https://backboard.railway.app/graphql/v2"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_val}",
+        "Project-Access-Token": token_val,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+
+    def execute_query(query_str: str, variables: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        body = {"query": query_str}
+        if variables:
+            body["variables"] = variables
+        try:
+            req = urllib.request.Request(endpoint, data=json.dumps(body).encode("utf-8"), headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw)
+        except Exception as e:
+            log.warning(f"Railway GraphQL request error during stop for Account {account_idx}: {e}")
+        return None
+
+    resolved_service_name = None
+    try:
+        token_context = execute_query("query { projectToken { projectId environmentId } }")
+        if token_context and "data" in token_context and token_context["data"].get("projectToken"):
+            project_id = token_context["data"]["projectToken"].get("projectId")
+            environment_id = token_context["data"]["projectToken"].get("environmentId")
+            if project_id and environment_id:
+                services_query = "query getProject($id: String!) { project(id: $id) { services { edges { node { id name } } } } }"
+                project_data = execute_query(services_query, {"id": project_id})
+                edges = project_data.get("data", {}).get("project", {}).get("services", {}).get("edges", []) if project_data else []
+                if edges:
+                    service_id = edges[0]["node"].get("id")
+                    resolved_service_name = edges[0]["node"].get("name")
+                    if service_id:
+                        deploy_query = (
+                            "query ($serviceId: String!, $environmentId: String!) { "
+                            "serviceInstance(serviceId: $serviceId, environmentId: $environmentId) { "
+                            "latestDeployment { id status } } }"
+                        )
+                        inst_data = execute_query(deploy_query, {"serviceId": service_id, "environmentId": environment_id})
+                        latest = inst_data.get("data", {}).get("serviceInstance", {}).get("latestDeployment") if inst_data else None
+                        if latest and latest.get("id"):
+                            dep_id = latest["id"]
+                            dep_status = latest.get("status", "")
+                            if dep_status not in ("REMOVED", "FAILED"):
+                                log.info(f"Stopping active deployment {dep_id} (Status: {dep_status}) on Account {account_idx}...")
+                                stop_res = execute_query("mutation ($id: String!) { deploymentStop(id: $id) }", {"id": dep_id})
+                                if stop_res and not stop_res.get("errors"):
+                                    log.info(f"Successfully stopped deployment on Account {account_idx} via deploymentStop.")
+                                    return True
+                                remove_res = execute_query("mutation ($id: String!) { deploymentRemove(id: $id) }", {"id": dep_id})
+                                if remove_res and not remove_res.get("errors"):
+                                    log.info(f"Successfully removed deployment on Account {account_idx} via deploymentRemove.")
+                                    return True
+    except Exception as e:
+        log.warning(f"Encountered error stopping Account {account_idx} via GraphQL: {e}")
+
+    railway_bin = shutil.which("railway")
+    cmd_base = [railway_bin] if railway_bin else ["npx", "@railway/cli"]
+    custom_env = os.environ.copy()
+    custom_env["RAILWAY_TOKEN"] = token_val
+    service_args = ["--service", resolved_service_name] if resolved_service_name and resolved_service_name != "UnknownService" else []
+
+    log.info(f"Falling back to CLI 'railway down' for Account {account_idx}...")
+    try:
+        proc_down = subprocess.run(
+            cmd_base + ["down", "-y"] + service_args,
+            env=custom_env,
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+        if proc_down.returncode == 0:
+            log.info(f"CLI 'railway down' succeeded for Account {account_idx}.")
+            return True
+        log.warning(f"CLI 'railway down' returned non-zero code ({proc_down.returncode}) for Account {account_idx}: {proc_down.stderr.strip()}")
+    except Exception as e:
+        log.error(f"Error invoking CLI 'railway down' for Account {account_idx}: {e}")
+
+    return False
+
+def get_account_deployment_status(account_idx: int) -> Optional[str]:
+    token_key = f"RAILWAY_TOKEN_{account_idx}"
+    token_val = os.getenv(token_key)
+    if not token_val:
+        return None
+
+    endpoint = "https://backboard.railway.app/graphql/v2"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token_val}",
+        "Project-Access-Token": token_val,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+
+    def execute_query(query_str: str, variables: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        body = {"query": query_str}
+        if variables:
+            body["variables"] = variables
+        try:
+            req = urllib.request.Request(endpoint, data=json.dumps(body).encode("utf-8"), headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if resp.status == 200:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw)
+        except Exception:
+            pass
+        return None
+
+    try:
+        token_context = execute_query("query { projectToken { projectId environmentId } }")
+        if token_context and "data" in token_context and token_context["data"].get("projectToken"):
+            project_id = token_context["data"]["projectToken"].get("projectId")
+            environment_id = token_context["data"]["projectToken"].get("environmentId")
+            if project_id and environment_id:
+                services_query = "query getProject($id: String!) { project(id: $id) { services { edges { node { id name } } } } }"
+                project_data = execute_query(services_query, {"id": project_id})
+                edges = project_data.get("data", {}).get("project", {}).get("services", {}).get("edges", []) if project_data else []
+                if edges:
+                    service_id = edges[0]["node"].get("id")
+                    if service_id:
+                        deploy_query = (
+                            "query ($serviceId: String!, $environmentId: String!) { "
+                            "serviceInstance(serviceId: $serviceId, environmentId: $environmentId) { "
+                            "latestDeployment { id status } } }"
+                        )
+                        inst_data = execute_query(deploy_query, {"serviceId": service_id, "environmentId": environment_id})
+                        latest = inst_data.get("data", {}).get("serviceInstance", {}).get("latestDeployment") if inst_data else None
+                        if latest and latest.get("status"):
+                            return str(latest["status"])
+    except Exception:
+        pass
+    return None
+
+def run_watchdog():
+    log.info("Starting Railway Multi-Account Failover Watchdog run...")
+
+    col = get_mongo_collection()
+    if col is None:
+        log.critical("Database connection unavailable. Aborting watchdog cycle.")
+        sys.exit(1)
+
+    now = time.time()
+    state = col.find_one({"_id": "cluster_state"})
+    if not state:
+        state = {
+            "_id": "cluster_state",
+            "active_account_index": 1,
+            "failover_history": [],
+            "circuit_breaker_locked": False,
+            "created_at": now,
+            "updated_at": now
+        }
+        col.insert_one(state)
+
+    webhook_url = os.getenv("DISCORD_FAILOVER_WEBHOOK") or os.getenv("BACKUP_WEBHOOK_URL")
+    event_name = os.getenv("GITHUB_EVENT_NAME", "")
+    force_reset = os.getenv("RESET_CIRCUIT_BREAKER", "").lower() in ("true", "1")
+
+    if event_name == "workflow_dispatch" or force_reset:
+        log.info("Manual workflow dispatch detected. Auto-unlocking Circuit Breaker and resetting failover history.")
+        col.update_one(
+            {"_id": "cluster_state"},
+            {"$set": {"circuit_breaker_locked": False, "failover_history": [], "updated_at": now}}
+        )
+        state["circuit_breaker_locked"] = False
+        state["failover_history"] = []
+
+    if state.get("circuit_breaker_locked", False):
+        log.critical("Cluster Circuit Breaker is active. Automated failover locked. Aborting.")
+        send_discord_webhook(webhook_url, {
+            "title": "🚨 Emergency Circuit Breaker Active",
+            "description": "Cluster rotasi saat ini terkunci (ROTATION_LOCKED). Jalankan workflow manual (workflow_dispatch) untuk membuka kunci.",
+            "color": 15158332,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        })
+        sys.exit(1)
+
+    active_idx = int(state.get("active_account_index", 1))
+    failover_history: List[float] = state.get("failover_history", [])
+
+    domain_key = f"RAILWAY_DOMAIN_{active_idx}"
+    domain_val = os.getenv(domain_key)
+    if not domain_val:
+        log.error(f"Missing {domain_key} in environment. Cannot execute initial health probe.")
+        sys.exit(1)
+
+    target_url = f"{normalize_domain(domain_val)}/health"
+    log.info(f"Monitoring Active Account {active_idx} at: {target_url}")
+
+    is_healthy = False
+    for attempt in range(1, 4):
+        log.info(f"Health check attempt {attempt}/3 on {target_url}...")
+        if probe_health_endpoint(target_url):
+            is_healthy = True
+            log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
+            break
+        if attempt < 3:
+            log.info("Attempt failed. Waiting 15s before retry triangulation...")
+            time.sleep(15)
+
+    if is_healthy:
+        log.info(f"Account {active_idx} is confirmed active and healthy. No failover required.")
+        sys.exit(0)
+
+    log.warning(f"CRITICAL: Account {active_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
+
+    configured = [i for i in range(1, 20) if os.getenv(f"RAILWAY_DOMAIN_{i}") and os.getenv(f"RAILWAY_TOKEN_{i}")]
+    if not configured:
+        configured = [1, 2, 3, 4, 5]
+    total_accounts = max(configured)
+
+    rotation_order = state.get("rotation_order")
+    if isinstance(rotation_order, list) and active_idx in rotation_order:
+        curr_pos = rotation_order.index(active_idx)
+        candidate_queue = [rotation_order[(curr_pos + offset) % len(rotation_order)] for offset in range(1, len(rotation_order))]
+    else:
+        candidate_queue = [((active_idx - 1 + offset) % total_accounts) + 1 for offset in range(1, total_accounts)]
+
+    log.info(f"Failover candidate sequence to evaluate: {candidate_queue}")
+
+    successful_candidate = None
+    triggered_candidates: List[int] = []
+    candidate_failure_reasons: Dict[int, str] = {}
+
+    for cand_idx in candidate_queue:
+        cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
+        cand_token = os.getenv(f"RAILWAY_TOKEN_{cand_idx}")
+        if not cand_domain or not cand_token:
+            log.warning(f"Skipping Candidate Account {cand_idx}: domain or token missing in environment.")
+            candidate_failure_reasons[cand_idx] = "Konfigurasi token/domain tidak ditemukan di environment"
+            continue
+
+        cand_health_url = f"{normalize_domain(cand_domain)}/health"
+        log.info(f"[Hunter] Evaluating Candidate Account {cand_idx} ({cand_health_url})...")
+
+        if probe_health_endpoint(cand_health_url, timeout=5):
+            log.info(f"[Hunter] Candidate Account {cand_idx} is already online and healthy!")
+            successful_candidate = cand_idx
+            candidate_failure_reasons[cand_idx] = "Online (200 OK)"
+            break
+
+        log.info(f"[Hunter] Triggering deployment for Candidate Account {cand_idx}...")
+        deploy_started = trigger_account_deployment(cand_idx)
+        if not deploy_started:
+            log.warning(f"[Hunter] Deployment failed to trigger for Candidate Account {cand_idx}. Skipping to next candidate.")
+            candidate_failure_reasons[cand_idx] = "Gagal memicu deployment (Limit saldo atau otentikasi)"
+            continue
+        triggered_candidates.append(cand_idx)
+
+        log.info(f"[Hunter] Deployment dispatched for Account {cand_idx}. Awaiting initial startup grace period (35s)...")
+        time.sleep(35)
+
+        verified = False
+        last_railway_status = None
+        for poll_attempt in range(1, 16):
+            log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx} at {cand_health_url}...")
+            if probe_health_endpoint(cand_health_url, timeout=8):
+                verified = True
+                log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY on attempt {poll_attempt}!")
+                break
+
+            if poll_attempt % 3 == 0 or poll_attempt >= 10:
+                current_status = get_account_deployment_status(cand_idx)
+                if current_status:
+                    last_railway_status = current_status
+                    log.info(f"[Hunter] Account {cand_idx} Railway deployment status: {current_status}")
+                    if current_status in ("FAILED", "CRASHED"):
+                        log.warning(f"[Hunter] Account {cand_idx} deployment reported {current_status}. Menghentikan polling kandidat ini.")
+                        break
+
+            time.sleep(10)
+
+        if verified:
+            successful_candidate = cand_idx
+            candidate_failure_reasons[cand_idx] = "Online (200 OK)"
+            break
+        else:
+            reason = f"Timeout verifikasi 3 menit (Status Railway: {last_railway_status or 'Unreachable'})"
+            candidate_failure_reasons[cand_idx] = reason
+            log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Advancing.")
+
+    if successful_candidate is not None:
+        accounts_to_stop = set()
+        if active_idx != successful_candidate:
+            accounts_to_stop.add(active_idx)
+        for cand in triggered_candidates:
+            if cand != successful_candidate:
+                accounts_to_stop.add(cand)
+
+        for old_acc in sorted(accounts_to_stop):
+            stop_account_deployment(old_acc)
+
+        failover_history.append(now)
+        col.update_one(
+            {"_id": "cluster_state"},
+            {
+                "$set": {
+                    "active_account_index": successful_candidate,
+                    "failover_history": failover_history[-20:],
+                    "updated_at": now
+                }
+            }
+        )
+
+        cand_domain = os.getenv(f"RAILWAY_DOMAIN_{successful_candidate}", "")
+        send_discord_webhook(webhook_url, {
+            "title": "✅ Railway Failover Berhasil (Terverifikasi)",
+            "description": (
+                f"Bot pada **Akun {active_idx}** terdeteksi mati / limit habis.\n"
+                f"Sistem otomatis memindahkan operasi dan memverifikasi **Akun {successful_candidate}** kini aktif dan online."
+            ),
+            "color": 3066993,
+            "fields": [
+                {"name": "Akun Sebelumnya (Mati)", "value": f"Akun {active_idx}", "inline": True},
+                {"name": "Akun Aktif Baru", "value": f"Akun {successful_candidate}", "inline": True},
+                {"name": "Domain Aktif", "value": cand_domain, "inline": False},
+                {"name": "Verifikasi /health", "value": "HTTP 200 OK (Bot Online)", "inline": True},
+                {"name": "Pemicu Deploy", "value": "Railway Public API (GitHub Latest Push)", "inline": True}
+            ],
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+        })
+        log.info(f"Failover sequence fully succeeded. Active account officially switched to {successful_candidate}.")
+        sys.exit(0)
+
+    log.critical("CRITICAL: All candidate accounts in the cluster failed to deploy or achieve healthy status.")
+    detail_lines = [f"• **Akun {c}**: {candidate_failure_reasons.get(c, 'Gagal verifikasi')}" for c in candidate_queue]
+    status_summary = "\n".join(detail_lines)
+    send_discord_webhook(webhook_url, {
+        "title": "🚨 CRITICAL: Semua Akun Gagal Failover",
+        "description": (
+            f"Watchdog telah mencoba merotasi ke seluruh akun cadangan ({candidate_queue}), "
+            "namun tidak ada satupun akun yang berhasil mencapai status healthy (200 OK).\n\n"
+            "**Ringkasan Status Tiap Akun:**\n"
+            f"{status_summary}\n\n"
+            "**Kemungkinan Penyebab:**\n"
+            "1. Sisa saldo kredit pada akun terkait telah habis ($0.00).\n"
+            "2. Container crash saat start atau build gagal.\n"
+            "3. Konfigurasi token atau domain pada GitHub Secrets bermasalah."
+        ),
+        "color": 15158332,
+        "fields": [
+            {"name": "Akun yang Dicoba", "value": ", ".join(f"Akun {c}" for c in candidate_queue), "inline": False},
+            {"name": "Status Bot", "value": "OFFLINE", "inline": True},
+            {"name": "Tindakan Diperlukan", "value": "Periksa sisa kredit atau log dashboard Railway pada masing-masing akun.", "inline": False}
+        ],
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
+    })
+    sys.exit(1)
+
+if __name__ == "__main__":
+    run_watchdog()
