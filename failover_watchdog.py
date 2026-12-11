@@ -612,12 +612,17 @@ def run_watchdog():
     log.info(f"Monitoring Active Account {active_idx} at: {target_url}")
 
     is_healthy = False
+    marked_watchdog_offline = False
     for attempt in range(1, 4):
         log.info(f"Health check attempt {attempt}/3 on {target_url}...")
         if probe_health_endpoint(target_url):
             is_healthy = True
             log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
             break
+        if not marked_watchdog_offline:
+            log.warning(f"Attempt {attempt} failed. Immediately setting ModPanel to OFFLINE while retrying...")
+            sync_modpanels_from_watchdog(col, is_offline=True)
+            marked_watchdog_offline = True
         if attempt < 3:
             log.info("Attempt failed. Waiting 15s before retry triangulation...")
             time.sleep(15)
@@ -749,7 +754,8 @@ def run_watchdog():
         sys.exit(0)
 
     log.critical("CRITICAL: All candidate accounts in the cluster failed to deploy or achieve healthy status.")
-    sync_modpanels_from_watchdog(col, is_offline=True)
+    if not marked_watchdog_offline:
+        sync_modpanels_from_watchdog(col, is_offline=True)
     detail_lines = [f"• **Akun {c}**: {candidate_failure_reasons.get(c, 'Gagal verifikasi')}" for c in candidate_queue]
     status_summary = "\n".join(detail_lines)
     send_discord_webhook(webhook_url, {
