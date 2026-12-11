@@ -40,13 +40,11 @@ jobs:
           RAILWAY_DOMAIN_3: ${{ secrets.RAILWAY_DOMAIN_3 }}
           RAILWAY_DOMAIN_4: ${{ secrets.RAILWAY_DOMAIN_4 }}
           RAILWAY_DOMAIN_5: ${{ secrets.RAILWAY_DOMAIN_5 }}
-          RAILWAY_DOMAIN_6: ${{ secrets.RAILWAY_DOMAIN_6 }}
           RAILWAY_TOKEN_1: ${{ secrets.RAILWAY_TOKEN_1 }}
           RAILWAY_TOKEN_2: ${{ secrets.RAILWAY_TOKEN_2 }}
           RAILWAY_TOKEN_3: ${{ secrets.RAILWAY_TOKEN_3 }}
           RAILWAY_TOKEN_4: ${{ secrets.RAILWAY_TOKEN_4 }}
           RAILWAY_TOKEN_5: ${{ secrets.RAILWAY_TOKEN_5 }}
-          RAILWAY_TOKEN_6: ${{ secrets.RAILWAY_TOKEN_6 }}
           DISCORD_FAILOVER_WEBHOOK: ${{ secrets.DISCORD_FAILOVER_WEBHOOK }}
           BACKUP_WEBHOOK_URL: ${{ secrets.BACKUP_WEBHOOK_URL }}
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}

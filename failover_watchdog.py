@@ -602,49 +602,60 @@ def run_watchdog():
     active_idx = int(state.get("active_account_index", 1))
     failover_history: List[float] = state.get("failover_history", [])
 
+    configured = [i for i in range(1, 20) if os.getenv(f"RAILWAY_DOMAIN_{i}") and os.getenv(f"RAILWAY_TOKEN_{i}")]
+    configured_set = set(configured)
+
     domain_key = f"RAILWAY_DOMAIN_{active_idx}"
     domain_val = os.getenv(domain_key)
-    if not domain_val:
-        log.error(f"Missing {domain_key} in environment. Cannot execute initial health probe.")
-        sys.exit(1)
-
-    target_url = f"{normalize_domain(domain_val)}/health"
-    log.info(f"Monitoring Active Account {active_idx} at: {target_url}")
 
     is_healthy = False
     marked_watchdog_offline = False
-    for attempt in range(1, 4):
-        log.info(f"Health check attempt {attempt}/3 on {target_url}...")
-        if probe_health_endpoint(target_url):
-            is_healthy = True
-            log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
-            break
-        if not marked_watchdog_offline:
-            log.warning(f"Attempt {attempt} failed. Immediately setting ModPanel to OFFLINE while retrying...")
+
+    if domain_val:
+        target_url = f"{normalize_domain(domain_val)}/health"
+        log.info(f"Monitoring Active Account {active_idx} at: {target_url}")
+
+        for attempt in range(1, 4):
+            log.info(f"Health check attempt {attempt}/3 on {target_url}...")
+            if probe_health_endpoint(target_url):
+                is_healthy = True
+                log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
+                break
+            if not marked_watchdog_offline:
+                log.warning(f"Attempt {attempt} failed. Immediately setting ModPanel to OFFLINE while retrying...")
+                sync_modpanels_from_watchdog(col, is_offline=True)
+                marked_watchdog_offline = True
+            if attempt < 3:
+                log.info("Attempt failed. Waiting 15s before retry triangulation...")
+                time.sleep(15)
+
+        if is_healthy:
+            log.info(f"Account {active_idx} is confirmed active and healthy. No failover required.")
+            sync_modpanels_from_watchdog(col, is_offline=False)
+            sys.exit(0)
+
+        log.warning(f"CRITICAL: Account {active_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
+    else:
+        if not configured:
+            log.error(f"Missing {domain_key} and no configured Railway accounts found. Cannot execute initial health probe.")
             sync_modpanels_from_watchdog(col, is_offline=True)
-            marked_watchdog_offline = True
-        if attempt < 3:
-            log.info("Attempt failed. Waiting 15s before retry triangulation...")
-            time.sleep(15)
-
-    if is_healthy:
-        log.info(f"Account {active_idx} is confirmed active and healthy. No failover required.")
-        sync_modpanels_from_watchdog(col, is_offline=False)
-        sys.exit(0)
-
-    log.warning(f"CRITICAL: Account {active_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
-
-    configured = [i for i in range(1, 20) if os.getenv(f"RAILWAY_DOMAIN_{i}") and os.getenv(f"RAILWAY_TOKEN_{i}")]
-    if not configured:
-        configured = [1, 2, 3, 4, 5]
-    total_accounts = max(configured)
+            sys.exit(1)
+        log.warning(f"Missing {domain_key} in environment (Akun {active_idx} dihapus/nonaktif). Mengevaluasi akun aktif tersedia: {configured}")
 
     rotation_order = state.get("rotation_order")
-    if isinstance(rotation_order, list) and active_idx in rotation_order:
-        curr_pos = rotation_order.index(active_idx)
-        candidate_queue = [rotation_order[(curr_pos + offset) % len(rotation_order)] for offset in range(1, len(rotation_order))]
+    if isinstance(rotation_order, list):
+        clean_order = [idx for idx in rotation_order if idx in configured_set]
+        for idx in configured:
+            if idx not in clean_order:
+                clean_order.append(idx)
     else:
-        candidate_queue = [((active_idx - 1 + offset) % total_accounts) + 1 for offset in range(1, total_accounts)]
+        clean_order = list(configured)
+
+    if active_idx in clean_order:
+        curr_pos = clean_order.index(active_idx)
+        candidate_queue = [clean_order[(curr_pos + offset) % len(clean_order)] for offset in range(1, len(clean_order))]
+    else:
+        candidate_queue = clean_order
 
     log.info(f"Failover candidate sequence to evaluate: {candidate_queue}")
 
@@ -652,66 +663,83 @@ def run_watchdog():
     triggered_candidates: List[int] = []
     candidate_failure_reasons: Dict[int, str] = {}
 
-    for cand_idx in candidate_queue:
-        cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
-        cand_token = os.getenv(f"RAILWAY_TOKEN_{cand_idx}")
-        if not cand_domain or not cand_token:
-            log.warning(f"Skipping Candidate Account {cand_idx}: domain or token missing in environment.")
-            candidate_failure_reasons[cand_idx] = "Konfigurasi token/domain tidak ditemukan di environment"
-            continue
+    if not domain_val:
+        for cand_idx in candidate_queue:
+            cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
+            if not cand_domain:
+                continue
+            cand_health_url = f"{normalize_domain(cand_domain)}/health"
+            log.info(f"[Recovery] Checking if Account {cand_idx} is already online ({cand_health_url})...")
+            if probe_health_endpoint(cand_health_url, timeout=5):
+                log.info(f"[Recovery] Account {cand_idx} is already online and healthy! Updating active_account_index.")
+                successful_candidate = cand_idx
+                candidate_failure_reasons[cand_idx] = "Online (200 OK)"
+                break
+        if successful_candidate is None and not marked_watchdog_offline:
+            sync_modpanels_from_watchdog(col, is_offline=True)
+            marked_watchdog_offline = True
 
-        cand_health_url = f"{normalize_domain(cand_domain)}/health"
-        log.info(f"[Hunter] Evaluating Candidate Account {cand_idx} ({cand_health_url})...")
+    if successful_candidate is None:
+        for cand_idx in candidate_queue:
+            cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
+            cand_token = os.getenv(f"RAILWAY_TOKEN_{cand_idx}")
+            if not cand_domain or not cand_token:
+                log.warning(f"Skipping Candidate Account {cand_idx}: domain or token missing in environment.")
+                candidate_failure_reasons[cand_idx] = "Konfigurasi token/domain tidak ditemukan di environment"
+                continue
 
-        if probe_health_endpoint(cand_health_url, timeout=5):
-            log.info(f"[Hunter] Candidate Account {cand_idx} is already online and healthy!")
-            successful_candidate = cand_idx
-            candidate_failure_reasons[cand_idx] = "Online (200 OK)"
-            break
+            cand_health_url = f"{normalize_domain(cand_domain)}/health"
+            log.info(f"[Hunter] Evaluating Candidate Account {cand_idx} ({cand_health_url})...")
 
-        log.info(f"[Hunter] Triggering deployment for Candidate Account {cand_idx}...")
-        deploy_started = trigger_account_deployment(cand_idx)
-        if not deploy_started:
-            log.warning(f"[Hunter] Deployment failed to trigger for Candidate Account {cand_idx}. Skipping to next candidate.")
-            candidate_failure_reasons[cand_idx] = "Gagal memicu deployment (Limit saldo atau otentikasi)"
-            continue
-        triggered_candidates.append(cand_idx)
-
-        log.info(f"[Hunter] Deployment dispatched for Account {cand_idx}. Awaiting initial startup grace period (35s)...")
-        time.sleep(35)
-
-        verified = False
-        last_railway_status = None
-        for poll_attempt in range(1, 16):
-            log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx} at {cand_health_url}...")
-            if probe_health_endpoint(cand_health_url, timeout=8):
-                verified = True
-                log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY on attempt {poll_attempt}!")
+            if probe_health_endpoint(cand_health_url, timeout=5):
+                log.info(f"[Hunter] Candidate Account {cand_idx} is already online and healthy!")
+                successful_candidate = cand_idx
+                candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
 
-            if poll_attempt % 3 == 0 or poll_attempt >= 10:
-                current_status = get_account_deployment_status(cand_idx)
-                if current_status:
-                    last_railway_status = current_status
-                    log.info(f"[Hunter] Account {cand_idx} Railway deployment status: {current_status}")
-                    if current_status in ("FAILED", "CRASHED"):
-                        log.warning(f"[Hunter] Account {cand_idx} deployment reported {current_status}. Menghentikan polling kandidat ini.")
-                        break
+            log.info(f"[Hunter] Triggering deployment for Candidate Account {cand_idx}...")
+            deploy_started = trigger_account_deployment(cand_idx)
+            if not deploy_started:
+                log.warning(f"[Hunter] Deployment failed to trigger for Candidate Account {cand_idx}. Skipping to next candidate.")
+                candidate_failure_reasons[cand_idx] = "Gagal memicu deployment (Limit saldo atau otentikasi)"
+                continue
+            triggered_candidates.append(cand_idx)
 
-            time.sleep(10)
+            log.info(f"[Hunter] Deployment dispatched for Account {cand_idx}. Awaiting initial startup grace period (35s)...")
+            time.sleep(35)
 
-        if verified:
-            successful_candidate = cand_idx
-            candidate_failure_reasons[cand_idx] = "Online (200 OK)"
-            break
-        else:
-            reason = f"Timeout verifikasi 3 menit (Status Railway: {last_railway_status or 'Unreachable'})"
-            candidate_failure_reasons[cand_idx] = reason
-            log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Advancing.")
+            verified = False
+            last_railway_status = None
+            for poll_attempt in range(1, 16):
+                log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx} at {cand_health_url}...")
+                if probe_health_endpoint(cand_health_url, timeout=8):
+                    verified = True
+                    log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY on attempt {poll_attempt}!")
+                    break
+
+                if poll_attempt % 3 == 0 or poll_attempt >= 10:
+                    current_status = get_account_deployment_status(cand_idx)
+                    if current_status:
+                        last_railway_status = current_status
+                        log.info(f"[Hunter] Account {cand_idx} Railway deployment status: {current_status}")
+                        if current_status in ("FAILED", "CRASHED"):
+                            log.warning(f"[Hunter] Account {cand_idx} deployment reported {current_status}. Menghentikan polling kandidat ini.")
+                            break
+
+                time.sleep(10)
+
+            if verified:
+                successful_candidate = cand_idx
+                candidate_failure_reasons[cand_idx] = "Online (200 OK)"
+                break
+            else:
+                reason = f"Timeout verifikasi 3 menit (Status Railway: {last_railway_status or 'Unreachable'})"
+                candidate_failure_reasons[cand_idx] = reason
+                log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Advancing.")
 
     if successful_candidate is not None:
         accounts_to_stop = set()
-        if active_idx != successful_candidate:
+        if active_idx != successful_candidate and active_idx in configured_set:
             accounts_to_stop.add(active_idx)
         for cand in triggered_candidates:
             if cand != successful_candidate:
