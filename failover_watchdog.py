@@ -178,14 +178,14 @@ def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
     else:
         if not was_watchdog_offline:
             return
-        try:
-            status_col.update_one(
-                {"_id": "data/status.json"},
-                {"$set": {"watchdog_offline": False, "watchdog_updated_at": now_ts}},
-            )
-        except Exception as e:
-            log.warning(f"[ModPanelSync] Gagal membersihkan watchdog_offline: {e}")
         if is_manual_offline:
+            try:
+                status_col.update_one(
+                    {"_id": "data/status.json"},
+                    {"$set": {"watchdog_offline": False, "watchdog_updated_at": now_ts}},
+                )
+            except Exception as e:
+                log.warning(f"[ModPanelSync] Gagal membersihkan watchdog_offline: {e}")
             log.info("[ModPanelSync] Bot dikunci Offline manual oleh Owner; ModPanel dibiarkan tetap merah.")
             return
 
@@ -217,6 +217,15 @@ def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
         if res is not None:
             updated += 1
         time.sleep(0.4)
+
+    if not is_offline and (updated > 0 or not any(isinstance(c, dict) and c.get("mod_panel_channel_id") and c.get("mod_panel_message_id") for c in all_settings.values())):
+        try:
+            status_col.update_one(
+                {"_id": "data/status.json"},
+                {"$set": {"watchdog_offline": False, "watchdog_updated_at": now_ts}},
+            )
+        except Exception as e:
+            log.warning(f"[ModPanelSync] Gagal membersihkan watchdog_offline: {e}")
 
     log.info(f"[ModPanelSync] Berhasil update {updated} ModPanel menjadi {'OFFLINE (Merah)' if is_offline else 'ONLINE (Hijau)'}.")
 
