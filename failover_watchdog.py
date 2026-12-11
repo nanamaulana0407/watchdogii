@@ -56,6 +56,170 @@ def send_discord_webhook(webhook_url: Optional[str], embed_data: Dict[str, Any])
     except Exception as e:
         log.error(f"Failed to deliver Discord webhook notification: {e}")
 
+_WIB_TZ = datetime.timezone(datetime.timedelta(hours=7))
+
+_MODPANEL_STATIC_BUTTONS = [
+    {"label": "Warn", "style": 2, "emoji": "⚠️", "custom_id": "modpanel_warn"},
+    {"label": "Timeout", "style": 1, "emoji": "⏳", "custom_id": "modpanel_timeout"},
+    {"label": "Kick", "style": 4, "emoji": "👢", "custom_id": "modpanel_kick"},
+    {"label": "Ban", "style": 4, "emoji": "🔨", "custom_id": "modpanel_ban"},
+    {"label": "Unwarn", "style": 3, "emoji": "🛡️", "custom_id": "modpanel_unwarn"},
+    {"label": "Untimeout", "style": 3, "emoji": "⏱️", "custom_id": "modpanel_untimeout"},
+    {"label": "Unban", "style": 3, "emoji": "🤝", "custom_id": "modpanel_unban"},
+    {"label": "Clear Chat", "style": 4, "emoji": "🧹", "custom_id": "modpanel_clear"},
+    {"label": "Lock", "style": 4, "emoji": "🔒", "custom_id": "modpanel_lock"},
+    {"label": "Unlock", "style": 3, "emoji": "🔓", "custom_id": "modpanel_unlock"},
+]
+
+def _discord_rest_json(method: str, path: str, token: str, payload: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    url = f"https://discord.com/api/v10{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bot {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot (https://github.com/nanamaulana0407/watchdogii, 1.0)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except Exception as e:
+        log.warning(f"[ModPanelSync] Discord REST {method} {path} gagal: {e}")
+        return None
+
+def _build_watchdog_modpanel_payload(guild_id: str, g_settings: Dict[str, Any], token: str, is_offline: bool) -> Dict[str, Any]:
+    guild_info = _discord_rest_json("GET", f"/guilds/{guild_id}?with_counts=true", token) or {}
+    guild_name = guild_info.get("name") or f"Server {guild_id}"
+    total_members = guild_info.get("approximate_member_count") or "?"
+    bot_count = g_settings.get("bot_count") or len(g_settings.get("known_bot_ids") or [])
+    human_members = max(0, total_members - bot_count) if isinstance(total_members, int) and isinstance(bot_count, int) else "?"
+    trap_count = len(g_settings.get("trigger_channels") or [])
+    trap_status = f"`{trap_count}` aktif" if trap_count > 0 else "Nonaktif"
+
+    if is_offline:
+        status_line = "🔴 **Offline / Maintenance**"
+        accent_color = 0xED4245
+        toggle_btn = {"label": "Bot Offline (Set Online)", "style": 4, "emoji": "🔴", "custom_id": "modpanel_toggle_status"}
+    else:
+        status_line = "🟢 **Online & Berjalan**"
+        accent_color = 0x2ECC71
+        toggle_btn = {"label": "Bot Online (Set Offline)", "style": 3, "emoji": "🟢", "custom_id": "modpanel_toggle_status"}
+
+    now_wib = datetime.datetime.now(_WIB_TZ).strftime("%d/%m/%Y %H:%M:%S")
+    text_body = (
+        f"# 🛡️ Moderator Control Panel - {guild_name}\n"
+        "Statistik real-time mengenai status server dan anggota.\n\n"
+        f"**📊 Statistik Server**\n👥 **Member:** `{total_members}` (🧍 `{human_members}` | 🤖 `{bot_count}`)\n\n"
+        f"**🌐 Status Sistem**\n{status_line}\n\n"
+        f"**🛡️ Keamanan & Moderasi**\n🪤 **Honeypot Trap:** {trap_status}\n\n"
+        f"*Terakhir diperbarui: {now_wib} WIB*"
+    )
+
+    card_components: List[Dict[str, Any]] = [
+        {"type": 12, "items": [{"media": {"url": "https://www.rtmbot.biz.id/costum/images/rtm_x_badut_banner_v2.jpg"}}]},
+        {"type": 10, "content": text_body},
+        {"type": 14, "spacing": 1, "divider": True},
+    ]
+
+    all_buttons = _MODPANEL_STATIC_BUTTONS + [toggle_btn]
+    for idx in range(0, len(all_buttons), 5):
+        row_items = []
+        for btn in all_buttons[idx:idx + 5]:
+            row_items.append({
+                "type": 2,
+                "style": btn["style"],
+                "label": btn["label"],
+                "custom_id": btn["custom_id"],
+                "emoji": {"name": btn["emoji"]},
+            })
+        card_components.append({"type": 1, "components": row_items})
+
+    return {
+        "components": [{"type": 17, "accent_color": accent_color, "components": card_components}],
+        "flags": 32768,
+        "allowed_mentions": {"parse": ["users", "roles", "everyone"]},
+    }
+
+def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
+    if cluster_col is None:
+        return
+    db = getattr(cluster_col, "database", None)
+    if db is None:
+        return
+
+    status_col = db["moderation_status"]
+    settings_col = db["moderation_settings"]
+    now_ts = time.time()
+
+    try:
+        status_doc = status_col.find_one({"_id": "data/status.json"}) or {}
+    except Exception as e:
+        log.warning(f"[ModPanelSync] Gagal membaca moderation_status: {e}")
+        return
+
+    manual_raw = str((status_doc.get("data") or {}).get("status", "online")).strip().lower()
+    is_manual_offline = manual_raw in ("dnd", "offline")
+    was_watchdog_offline = bool(status_doc.get("watchdog_offline", False))
+
+    if is_offline:
+        try:
+            status_col.update_one(
+                {"_id": "data/status.json"},
+                {"$set": {"watchdog_offline": True, "watchdog_updated_at": now_ts}},
+                upsert=True,
+            )
+        except Exception as e:
+            log.warning(f"[ModPanelSync] Gagal menyimpan watchdog_offline=True: {e}")
+    else:
+        if not was_watchdog_offline:
+            return
+        try:
+            status_col.update_one(
+                {"_id": "data/status.json"},
+                {"$set": {"watchdog_offline": False, "watchdog_updated_at": now_ts}},
+            )
+        except Exception as e:
+            log.warning(f"[ModPanelSync] Gagal membersihkan watchdog_offline: {e}")
+        if is_manual_offline:
+            log.info("[ModPanelSync] Bot dikunci Offline manual oleh Owner; ModPanel dibiarkan tetap merah.")
+            return
+
+    discord_token = (os.getenv("DISCORD_TOKEN") or "").strip()
+    if not discord_token:
+        log.warning("[ModPanelSync] DISCORD_TOKEN belum diatur di secrets; skip update visual ModPanel Discord.")
+        return
+
+    try:
+        settings_doc = settings_col.find_one({"_id": "data/settings.json"}) or {}
+    except Exception as e:
+        log.warning(f"[ModPanelSync] Gagal membaca moderation_settings: {e}")
+        return
+
+    all_settings = settings_doc.get("data") or {}
+    if not isinstance(all_settings, dict):
+        return
+
+    updated = 0
+    for gid, g_cfg in all_settings.items():
+        if not isinstance(g_cfg, dict):
+            continue
+        ch_id = g_cfg.get("mod_panel_channel_id")
+        msg_id = g_cfg.get("mod_panel_message_id")
+        if not ch_id or not msg_id:
+            continue
+        payload = _build_watchdog_modpanel_payload(str(gid), g_cfg, discord_token, is_offline=is_offline)
+        res = _discord_rest_json("PATCH", f"/channels/{ch_id}/messages/{msg_id}", discord_token, payload)
+        if res is not None:
+            updated += 1
+        time.sleep(0.4)
+
+    log.info(f"[ModPanelSync] Berhasil update {updated} ModPanel menjadi {'OFFLINE (Merah)' if is_offline else 'ONLINE (Hijau)'}.")
+
 def probe_health_endpoint(url: str, timeout: int = 10) -> bool:
     try:
         req = urllib.request.Request(
@@ -460,6 +624,7 @@ def run_watchdog():
 
     if is_healthy:
         log.info(f"Account {active_idx} is confirmed active and healthy. No failover required.")
+        sync_modpanels_from_watchdog(col, is_offline=False)
         sys.exit(0)
 
     log.warning(f"CRITICAL: Account {active_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
@@ -580,9 +745,11 @@ def run_watchdog():
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
         })
         log.info(f"Failover sequence fully succeeded. Active account officially switched to {successful_candidate}.")
+        sync_modpanels_from_watchdog(col, is_offline=False)
         sys.exit(0)
 
     log.critical("CRITICAL: All candidate accounts in the cluster failed to deploy or achieve healthy status.")
+    sync_modpanels_from_watchdog(col, is_offline=True)
     detail_lines = [f"• **Akun {c}**: {candidate_failure_reasons.get(c, 'Gagal verifikasi')}" for c in candidate_queue]
     status_summary = "\n".join(detail_lines)
     send_discord_webhook(webhook_url, {

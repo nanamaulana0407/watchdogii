@@ -49,6 +49,7 @@ jobs:
           RAILWAY_TOKEN_6: ${{ secrets.RAILWAY_TOKEN_6 }}
           DISCORD_FAILOVER_WEBHOOK: ${{ secrets.DISCORD_FAILOVER_WEBHOOK }}
           BACKUP_WEBHOOK_URL: ${{ secrets.BACKUP_WEBHOOK_URL }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
