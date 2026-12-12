@@ -2,6 +2,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,8 +11,65 @@ import urllib.parse
 import urllib.request
 from typing import Optional, Dict, Any, List, Tuple
 
+_SECRET_ENV_PREFIXES = ("RAILWAY_DOMAIN_", "RAILWAY_TOKEN_")
+_SECRET_ENV_KEYS = (
+    "MONGODB_URI",
+    "DISCORD_TOKEN",
+    "DISCORD_FAILOVER_WEBHOOK",
+    "BACKUP_WEBHOOK_URL",
+    "WATCHDOG_DIAG_TOKEN",
+)
+_DOMAIN_HOST_RE = re.compile(r"^[a-zA-Z0-9.-]+(?::\d{1,5})?$")
+_URL_HOST_REDACT_RE = re.compile(r"https?://[^\s/$.?#].[^\s]*", re.IGNORECASE)
+_MONGO_URI_REDACT_RE = re.compile(r"mongodb(?:\+srv)?://[^\s]+", re.IGNORECASE)
+_DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api/webhooks/\d+/[A-Za-z0-9._-]+/?$")
+
+
+def _collect_secret_values() -> List[str]:
+    vals: List[str] = []
+    for k, v in os.environ.items():
+        if not v or len(v.strip()) < 4:
+            continue
+        if k in _SECRET_ENV_KEYS or k.startswith(_SECRET_ENV_PREFIXES):
+            cleaned = v.strip()
+            vals.append(cleaned)
+            stripped_proto = re.sub(r"^https?://", "", cleaned, flags=re.IGNORECASE).rstrip("/")
+            if len(stripped_proto) >= 4:
+                vals.append(stripped_proto)
+    return sorted(set(vals), key=len, reverse=True)
+
+
+def _redact_text(text: Any) -> str:
+    s = str(text)
+    for secret_val in _collect_secret_values():
+        if secret_val in s:
+            s = s.replace(secret_val, "[REDACTED]")
+    s = _MONGO_URI_REDACT_RE.sub("mongodb://[REDACTED]", s)
+    s = _URL_HOST_REDACT_RE.sub(lambda m: m.group(0) if "backboard.railway.app" in m.group(0) or "discord.com/api/v10" in m.group(0) else "[REDACTED_URL]", s)
+    return s
+
+
+class _SecretRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        record.msg = _redact_text(msg)
+        record.args = ()
+        return True
+
+
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 log = logging.getLogger("FailoverWatchdog")
+log.addFilter(_SecretRedactionFilter())
+
+
+def _isolated_railway_env(token_val: str) -> Dict[str, str]:
+    safe_env: Dict[str, str] = {"RAILWAY_TOKEN": token_val, "CI": "true"}
+    for key in ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL"):
+        val = os.environ.get(key)
+        if val:
+            safe_env[key] = val
+    return safe_env
+
 
 def get_mongo_collection():
     mongo_uri = os.getenv("MONGODB_URI")
@@ -24,20 +82,26 @@ def get_mongo_collection():
         db = client["reSwan"]
         return db["cluster_control"]
     except Exception as e:
-        log.error(f"Failed to connect to MongoDB Atlas: {e}")
+        log.error(f"Failed to connect to MongoDB Atlas: {_redact_text(e)}")
         return None
 
+
 def normalize_domain(domain_raw: str) -> str:
-    cleaned = domain_raw.strip()
+    if not domain_raw:
+        return ""
+    cleaned = domain_raw.strip().strip('"').strip("'")
     if cleaned.startswith("http://"):
         cleaned = cleaned[7:]
     elif cleaned.startswith("https://"):
         cleaned = cleaned[8:]
-    cleaned = cleaned.rstrip("/")
+    cleaned = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip()
+    if not cleaned or "@" in cleaned or not _DOMAIN_HOST_RE.match(cleaned):
+        return ""
     return f"https://{cleaned}"
 
+
 def send_discord_webhook(webhook_url: Optional[str], embed_data: Dict[str, Any]):
-    if not webhook_url:
+    if not webhook_url or not _DISCORD_WEBHOOK_RE.match(webhook_url.strip()):
         return
     try:
         payload = {
@@ -47,14 +111,14 @@ def send_discord_webhook(webhook_url: Optional[str], embed_data: Dict[str, Any])
         }
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
-            webhook_url,
+            webhook_url.strip(),
             data=data,
             headers={"Content-Type": "application/json", "User-Agent": "FailoverWatchdog/1.0"}
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             log.info(f"Discord webhook notification dispatched (Status {resp.status}).")
     except Exception as e:
-        log.error(f"Failed to deliver Discord webhook notification: {e}")
+        log.error(f"Failed to deliver Discord webhook notification ({type(e).__name__}).")
 
 _WIB_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
@@ -86,10 +150,11 @@ def _discord_rest_json(method: str, path: str, token: str, payload: Optional[Dic
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = resp.read(262144).decode("utf-8")
             return json.loads(raw) if raw else {}
     except Exception as e:
-        log.warning(f"[ModPanelSync] Discord REST {method} {path} gagal: {e}")
+        action_hint = "GuildInfo" if "/guilds/" in path else ("ModPanel" if "/messages/" in path else "REST")
+        log.warning(f"[ModPanelSync] Discord {method} {action_hint} gagal ({type(e).__name__}).")
         return None
 
 def _build_watchdog_modpanel_payload(guild_id: str, g_settings: Dict[str, Any], token: str, is_offline: bool) -> Dict[str, Any]:
@@ -229,18 +294,21 @@ def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
 
     log.info(f"[ModPanelSync] Berhasil update {updated} ModPanel menjadi {'OFFLINE (Merah)' if is_offline else 'ONLINE (Hijau)'}.")
 
-def probe_health_endpoint(url: str, timeout: int = 10) -> bool:
+def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Target") -> bool:
+    if not url or not url.startswith("https://"):
+        return False
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Railway-Watchdog-Probe/1.0",
+        "Accept": "application/json"
+    }
+    diag_token = (os.getenv("WATCHDOG_DIAG_TOKEN") or "").strip()
+    if diag_token:
+        headers["X-Watchdog-Token"] = diag_token
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Railway-Watchdog-Probe/1.0",
-                "Accept": "application/json"
-            }
-        )
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as response:
             if response.status == 200:
-                raw = response.read().decode("utf-8")
+                raw = response.read(65536).decode("utf-8")
                 try:
                     parsed = json.loads(raw)
                     return parsed.get("status") == "healthy" or parsed.get("bot") == "online"
@@ -248,7 +316,7 @@ def probe_health_endpoint(url: str, timeout: int = 10) -> bool:
                     return "Bot is alive" in raw or "Pong!" in raw
             return False
     except Exception as e:
-        log.warning(f"Health probe to {url} failed: {e}")
+        log.warning(f"Health probe to {account_label} failed ({type(e).__name__}).")
         return False
 
 def get_current_commit_sha() -> Optional[str]:
@@ -299,7 +367,7 @@ def trigger_railway_graphql_deploy(token: str, commit_sha: Optional[str] = None)
         log.warning("Incomplete projectToken context (missing projectId or environmentId).")
         return False, None
 
-    log.info(f"Resolved Railway Project ID: {project_id}, Environment ID: {environment_id}")
+    log.info("Resolved Railway project and environment context.")
     services_query = "query getProject($id: String!) { project(id: $id) { services { edges { node { id name } } } } }"
     project_data = execute_query(services_query, {"id": project_id})
     if not project_data or "data" not in project_data:
@@ -308,12 +376,12 @@ def trigger_railway_graphql_deploy(token: str, commit_sha: Optional[str] = None)
 
     edges = project_data.get("data", {}).get("project", {}).get("services", {}).get("edges", [])
     if not edges:
-        log.warning(f"No services found in Railway Project {project_id}.")
+        log.warning("No services found in Railway project.")
         return False, None
 
     service_id = edges[0]["node"].get("id")
     service_name = edges[0]["node"].get("name", "UnknownService")
-    log.info(f"Targeting Railway Service: {service_name} (ID: {service_id})")
+    log.info("Targeting Railway service via GraphQL.")
 
     if commit_sha:
         log.info(f"Triggering serviceInstanceDeployV2 for commit {commit_sha[:7]}...")
@@ -349,10 +417,11 @@ def trigger_railway_graphql_deploy(token: str, commit_sha: Optional[str] = None)
 
 def trigger_railway_cli_deploy(account_idx: int, token_val: str, service_name: Optional[str] = None) -> bool:
     railway_bin = shutil.which("railway")
-    cmd_base = [railway_bin] if railway_bin else ["npx", "@railway/cli"]
-
-    custom_env = os.environ.copy()
-    custom_env["RAILWAY_TOKEN"] = token_val
+    if not railway_bin:
+        log.info(f"Railway CLI binary not installed; skipping CLI fallback for Account {account_idx}.")
+        return False
+    cmd_base = [railway_bin]
+    custom_env = _isolated_railway_env(token_val)
 
     service_args = ["--service", service_name] if service_name and service_name != "UnknownService" else []
 
@@ -398,7 +467,7 @@ def trigger_railway_cli_deploy(account_idx: int, token_val: str, service_name: O
         if proc_up.returncode == 0:
             log.info(f"CLI up --detach succeeded for Account {account_idx}.")
             return True
-        log.error(f"CLI up --detach failed (code {proc_up.returncode}): {proc_up.stderr.strip()}")
+        log.error(f"CLI up --detach failed (code {proc_up.returncode}) for Account {account_idx}.")
     except Exception as e:
         log.error(f"CLI up --detach encountered error: {e}")
 
@@ -475,7 +544,7 @@ def stop_account_deployment(account_idx: int) -> bool:
                             dep_id = latest["id"]
                             dep_status = latest.get("status", "")
                             if dep_status not in ("REMOVED", "FAILED"):
-                                log.info(f"Stopping active deployment {dep_id} (Status: {dep_status}) on Account {account_idx}...")
+                                log.info(f"Stopping active deployment (Status: {dep_status}) on Account {account_idx}...")
                                 stop_res = execute_query("mutation ($id: String!) { deploymentStop(id: $id) }", {"id": dep_id})
                                 if stop_res and not stop_res.get("errors"):
                                     log.info(f"Successfully stopped deployment on Account {account_idx} via deploymentStop.")
@@ -485,12 +554,13 @@ def stop_account_deployment(account_idx: int) -> bool:
                                     log.info(f"Successfully removed deployment on Account {account_idx} via deploymentRemove.")
                                     return True
     except Exception as e:
-        log.warning(f"Encountered error stopping Account {account_idx} via GraphQL: {e}")
+        log.warning(f"Encountered error stopping Account {account_idx} via GraphQL ({type(e).__name__}).")
 
     railway_bin = shutil.which("railway")
-    cmd_base = [railway_bin] if railway_bin else ["npx", "@railway/cli"]
-    custom_env = os.environ.copy()
-    custom_env["RAILWAY_TOKEN"] = token_val
+    if not railway_bin:
+        return False
+    cmd_base = [railway_bin]
+    custom_env = _isolated_railway_env(token_val)
     service_args = ["--service", resolved_service_name] if resolved_service_name and resolved_service_name != "UnknownService" else []
 
     log.info(f"Falling back to CLI 'railway down' for Account {account_idx}...")
@@ -505,7 +575,7 @@ def stop_account_deployment(account_idx: int) -> bool:
         if proc_down.returncode == 0:
             log.info(f"CLI 'railway down' succeeded for Account {account_idx}.")
             return True
-        log.warning(f"CLI 'railway down' returned non-zero code ({proc_down.returncode}) for Account {account_idx}: {proc_down.stderr.strip()}")
+        log.warning(f"CLI 'railway down' returned non-zero code ({proc_down.returncode}) for Account {account_idx}.")
     except Exception as e:
         log.error(f"Error invoking CLI 'railway down' for Account {account_idx}: {e}")
 
@@ -611,7 +681,10 @@ def run_watchdog():
     active_idx = int(state.get("active_account_index", 1))
     failover_history: List[float] = state.get("failover_history", [])
 
-    configured = [i for i in range(1, 20) if os.getenv(f"RAILWAY_DOMAIN_{i}") and os.getenv(f"RAILWAY_TOKEN_{i}")]
+    configured = [
+        i for i in range(1, 20)
+        if normalize_domain(os.getenv(f"RAILWAY_DOMAIN_{i}", "")) and (os.getenv(f"RAILWAY_TOKEN_{i}") or "").strip()
+    ]
     configured_set = set(configured)
 
     domain_key = f"RAILWAY_DOMAIN_{active_idx}"
@@ -620,13 +693,15 @@ def run_watchdog():
     is_healthy = False
     marked_watchdog_offline = False
 
-    if domain_val:
-        target_url = f"{normalize_domain(domain_val)}/health"
-        log.info(f"Monitoring Active Account {active_idx} at: {target_url}")
+    norm_active_domain = normalize_domain(domain_val) if domain_val else ""
+
+    if norm_active_domain:
+        target_url = f"{norm_active_domain}/health"
+        log.info(f"Monitoring Active Account {active_idx} (/health)...")
 
         for attempt in range(1, 4):
-            log.info(f"Health check attempt {attempt}/3 on {target_url}...")
-            if probe_health_endpoint(target_url):
+            log.info(f"Health check attempt {attempt}/3 on Account {active_idx}...")
+            if probe_health_endpoint(target_url, account_label=f"Account {active_idx}"):
                 is_healthy = True
                 log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
                 break
@@ -672,14 +747,15 @@ def run_watchdog():
     triggered_candidates: List[int] = []
     candidate_failure_reasons: Dict[int, str] = {}
 
-    if not domain_val:
+    if not norm_active_domain:
         for cand_idx in candidate_queue:
             cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
-            if not cand_domain:
+            norm_cand_domain = normalize_domain(cand_domain) if cand_domain else ""
+            if not norm_cand_domain:
                 continue
-            cand_health_url = f"{normalize_domain(cand_domain)}/health"
-            log.info(f"[Recovery] Checking if Account {cand_idx} is already online ({cand_health_url})...")
-            if probe_health_endpoint(cand_health_url, timeout=5):
+            cand_health_url = f"{norm_cand_domain}/health"
+            log.info(f"[Recovery] Checking if Account {cand_idx} is already online...")
+            if probe_health_endpoint(cand_health_url, timeout=5, account_label=f"Account {cand_idx}"):
                 log.info(f"[Recovery] Account {cand_idx} is already online and healthy! Updating active_account_index.")
                 successful_candidate = cand_idx
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
@@ -692,15 +768,16 @@ def run_watchdog():
         for cand_idx in candidate_queue:
             cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
             cand_token = os.getenv(f"RAILWAY_TOKEN_{cand_idx}")
-            if not cand_domain or not cand_token:
-                log.warning(f"Skipping Candidate Account {cand_idx}: domain or token missing in environment.")
-                candidate_failure_reasons[cand_idx] = "Konfigurasi token/domain tidak ditemukan di environment"
+            norm_cand_domain = normalize_domain(cand_domain) if cand_domain else ""
+            if not norm_cand_domain or not cand_token:
+                log.warning(f"Skipping Candidate Account {cand_idx}: domain or token missing/invalid in environment.")
+                candidate_failure_reasons[cand_idx] = "Konfigurasi token/domain tidak valid atau tidak ditemukan"
                 continue
 
-            cand_health_url = f"{normalize_domain(cand_domain)}/health"
-            log.info(f"[Hunter] Evaluating Candidate Account {cand_idx} ({cand_health_url})...")
+            cand_health_url = f"{norm_cand_domain}/health"
+            log.info(f"[Hunter] Evaluating Candidate Account {cand_idx}...")
 
-            if probe_health_endpoint(cand_health_url, timeout=5):
+            if probe_health_endpoint(cand_health_url, timeout=5, account_label=f"Account {cand_idx}"):
                 log.info(f"[Hunter] Candidate Account {cand_idx} is already online and healthy!")
                 successful_candidate = cand_idx
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
@@ -720,8 +797,8 @@ def run_watchdog():
             verified = False
             last_railway_status = None
             for poll_attempt in range(1, 16):
-                log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx} at {cand_health_url}...")
-                if probe_health_endpoint(cand_health_url, timeout=8):
+                log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx}...")
+                if probe_health_endpoint(cand_health_url, timeout=8, account_label=f"Account {cand_idx}"):
                     verified = True
                     log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY on attempt {poll_attempt}!")
                     break
