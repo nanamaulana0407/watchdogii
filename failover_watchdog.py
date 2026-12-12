@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Optional, Dict, Any, List, Tuple
@@ -296,6 +297,7 @@ def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
 
 def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Target") -> bool:
     if not url or not url.startswith("https://"):
+        log.warning(f"Health probe to {account_label} skipped (invalid/empty URL).")
         return False
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Railway-Watchdog-Probe/1.0",
@@ -311,10 +313,20 @@ def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Tar
                 raw = response.read(65536).decode("utf-8")
                 try:
                     parsed = json.loads(raw)
-                    return parsed.get("status") == "healthy" or parsed.get("bot") == "online"
+                    ok = parsed.get("status") == "healthy" or parsed.get("bot") == "online"
+                    if not ok:
+                        log.warning(f"Health probe to {account_label} returned HTTP 200 without healthy status.")
+                    return ok
                 except Exception:
-                    return "Bot is alive" in raw or "Pong!" in raw
+                    ok = "Bot is alive" in raw or "Pong!" in raw
+                    if not ok:
+                        log.warning(f"Health probe to {account_label} returned HTTP 200 with unexpected body.")
+                    return ok
+            log.warning(f"Health probe to {account_label} failed (HTTP {response.status}).")
             return False
+    except urllib.error.HTTPError as e:
+        log.warning(f"Health probe to {account_label} failed (HTTPError {e.code}).")
+        return False
     except Exception as e:
         log.warning(f"Health probe to {account_label} failed ({type(e).__name__}).")
         return False
@@ -480,8 +492,9 @@ def trigger_account_deployment(account_idx: int) -> bool:
         log.error(f"Cannot deploy Account {account_idx}: {token_key} is missing in environment.")
         return False
 
-    commit_sha = get_current_commit_sha()
-    log.info(f"Commencing deployment sequence for Account {account_idx} (Commit: {commit_sha[:7] if commit_sha else 'HEAD'})...")
+    # GITHUB_SHA belongs to watchdogii, not the target bot repo; only pin SHA if TARGET_REPO_SHA is set.
+    commit_sha = (os.getenv("TARGET_REPO_SHA") or "").strip() or None
+    log.info(f"Commencing deployment sequence for Account {account_idx} ({f'Commit: {commit_sha[:7]}' if commit_sha else 'Latest GitHub Push'})...")
 
     deploy_ok, resolved_service_name = trigger_railway_graphql_deploy(token_val, commit_sha)
     if deploy_ok:
@@ -680,6 +693,14 @@ def run_watchdog():
 
     active_idx = int(state.get("active_account_index", 1))
     failover_history: List[float] = state.get("failover_history", [])
+    leader_lock = state.get("leader_lock") if isinstance(state.get("leader_lock"), dict) else {}
+    lock_acc_raw = leader_lock.get("account_index")
+    lock_hb_raw = leader_lock.get("last_heartbeat")
+    lock_acc: Optional[int] = int(lock_acc_raw) if isinstance(lock_acc_raw, (int, float, str)) and str(lock_acc_raw).isdigit() else None
+    lock_hb_age: Optional[int] = None
+    if isinstance(lock_hb_raw, (int, float)) and lock_hb_raw > 0:
+        lock_hb_age = max(0, int(now - float(lock_hb_raw)))
+        log.info(f"MongoDB cluster_state: active_account_index={active_idx}, leader_lock=Account {lock_acc} (heartbeat {lock_hb_age}s lalu).")
 
     configured = [
         i for i in range(1, 20)
@@ -739,7 +760,11 @@ def run_watchdog():
         curr_pos = clean_order.index(active_idx)
         candidate_queue = [clean_order[(curr_pos + offset) % len(clean_order)] for offset in range(1, len(clean_order))]
     else:
-        candidate_queue = clean_order
+        candidate_queue = list(clean_order)
+
+    if lock_acc in configured_set and lock_acc in candidate_queue and lock_hb_age is not None and lock_hb_age <= 120:
+        candidate_queue.remove(lock_acc)
+        candidate_queue.insert(0, lock_acc)
 
     log.info(f"Failover candidate sequence to evaluate: {candidate_queue}")
 
@@ -755,11 +780,13 @@ def run_watchdog():
                 continue
             cand_health_url = f"{norm_cand_domain}/health"
             log.info(f"[Recovery] Checking if Account {cand_idx} is already online...")
-            if probe_health_endpoint(cand_health_url, timeout=5, account_label=f"Account {cand_idx}"):
+            if probe_health_endpoint(cand_health_url, timeout=8, account_label=f"Account {cand_idx}"):
                 log.info(f"[Recovery] Account {cand_idx} is already online and healthy! Updating active_account_index.")
                 successful_candidate = cand_idx
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
+            if lock_acc == cand_idx and lock_hb_age is not None and lock_hb_age <= 60:
+                log.warning(f"[Recovery] Account {cand_idx} baru heartbeat di MongoDB ({lock_hb_age}s lalu), namun /health gagal. Pastikan secret RAILWAY_DOMAIN_{cand_idx} sesuai dengan domain Railway Account {cand_idx}!")
         if successful_candidate is None and not marked_watchdog_offline:
             sync_modpanels_from_watchdog(col, is_offline=True)
             marked_watchdog_offline = True
