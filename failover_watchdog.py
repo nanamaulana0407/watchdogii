@@ -1,3 +1,4 @@
+import concurrent.futures
 import datetime
 import json
 import logging
@@ -295,10 +296,11 @@ def sync_modpanels_from_watchdog(cluster_col, is_offline: bool):
 
     log.info(f"[ModPanelSync] Berhasil update {updated} ModPanel menjadi {'OFFLINE (Merah)' if is_offline else 'ONLINE (Hijau)'}.")
 
-def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Target") -> bool:
+def probe_health_details(url: str, timeout: int = 10, account_label: str = "Target") -> Tuple[bool, str, Dict[str, Any]]:
+    """Probe /health and distinguish active leader ('leader'), 'standby', or 'down'."""
     if not url or not url.startswith("https://"):
         log.warning(f"Health probe to {account_label} skipped (invalid/empty URL).")
-        return False
+        return False, "down", {}
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Railway-Watchdog-Probe/1.0",
         "Accept": "application/json"
@@ -313,23 +315,72 @@ def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Tar
                 raw = response.read(65536).decode("utf-8")
                 try:
                     parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        parsed = {}
+                    if parsed.get("is_leader") is False or parsed.get("status") == "standby" or parsed.get("bot") == "standby":
+                        log.info(f"Health probe to {account_label} returned STANDBY (is_leader=False).")
+                        return False, "standby", parsed
                     ok = parsed.get("status") == "healthy" or parsed.get("bot") == "online"
                     if not ok:
                         log.warning(f"Health probe to {account_label} returned HTTP 200 without healthy status.")
-                    return ok
+                        return False, "down", parsed
+                    return True, "leader", parsed
                 except Exception:
                     ok = "Bot is alive" in raw or "Pong!" in raw
                     if not ok:
                         log.warning(f"Health probe to {account_label} returned HTTP 200 with unexpected body.")
-                    return ok
+                        return False, "down", {}
+                    return True, "leader", {}
             log.warning(f"Health probe to {account_label} failed (HTTP {response.status}).")
-            return False
+            return False, "down", {}
     except urllib.error.HTTPError as e:
         log.warning(f"Health probe to {account_label} failed (HTTPError {e.code}).")
-        return False
+        return False, "down", {}
     except Exception as e:
         log.warning(f"Health probe to {account_label} failed ({type(e).__name__}).")
-        return False
+        return False, "down", {}
+
+
+def probe_health_endpoint(url: str, timeout: int = 10, account_label: str = "Target") -> bool:
+    ok, _, _ = probe_health_details(url, timeout=timeout, account_label=account_label)
+    return ok
+
+
+_ACTIVE_RAILWAY_STATUSES = {"SUCCESS", "DEPLOYING", "INITIALIZING", "BUILDING", "WAITING"}
+
+
+def enforce_single_active_account(configured: List[int], winner_idx: int, already_stopped: Optional[set] = None) -> List[int]:
+    """Ensure no duplicate Railway accounts remain active alongside winner_idx."""
+    skip = set(already_stopped or set())
+    others = [idx for idx in configured if idx != winner_idx and idx not in skip]
+    if not others:
+        return []
+
+    def _inspect_other(acc_idx: int) -> Tuple[int, str, Optional[str]]:
+        domain = normalize_domain(os.getenv(f"RAILWAY_DOMAIN_{acc_idx}", ""))
+        kind = "down"
+        if domain:
+            _, kind, _ = probe_health_details(f"{domain}/health", timeout=4, account_label=f"DuplicateCheck Account {acc_idx}")
+        dep_status = get_account_deployment_status(acc_idx)
+        return acc_idx, kind, dep_status
+
+    stopped: List[int] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(others))) as pool:
+        futures = [pool.submit(_inspect_other, idx) for idx in others]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                acc_idx, kind, dep_status = fut.result()
+            except Exception:
+                continue
+            is_running = kind in ("leader", "standby") or (dep_status in _ACTIVE_RAILWAY_STATUSES)
+            if is_running:
+                log.warning(
+                    f"[SingleActive] Account {acc_idx} terdeteksi masih aktif (health={kind}, railway={dep_status}) "
+                    f"saat Account {winner_idx} sudah aktif. Menghentikan Account {acc_idx}..."
+                )
+                if stop_account_deployment(acc_idx):
+                    stopped.append(acc_idx)
+    return sorted(stopped)
 
 def get_current_commit_sha() -> Optional[str]:
     sha = os.getenv("GITHUB_SHA")
@@ -708,7 +759,15 @@ def run_watchdog():
     ]
     configured_set = set(configured)
 
-    domain_key = f"RAILWAY_DOMAIN_{active_idx}"
+    monitor_idx = active_idx
+    if lock_acc in configured_set and lock_hb_age is not None and lock_hb_age <= 120 and lock_acc != active_idx:
+        log.info(
+            f"leader_lock aktif pada Account {lock_acc} (heartbeat {lock_hb_age}s lalu), "
+            f"memprioritaskan pemeriksaan Account {lock_acc} sebelum active_account_index={active_idx}."
+        )
+        monitor_idx = lock_acc
+
+    domain_key = f"RAILWAY_DOMAIN_{monitor_idx}"
     domain_val = os.getenv(domain_key)
 
     is_healthy = False
@@ -718,16 +777,17 @@ def run_watchdog():
 
     if norm_active_domain:
         target_url = f"{norm_active_domain}/health"
-        log.info(f"Monitoring Active Account {active_idx} (/health)...")
+        log.info(f"Monitoring Active Account {monitor_idx} (/health)...")
 
         for attempt in range(1, 4):
-            log.info(f"Health check attempt {attempt}/3 on Account {active_idx}...")
-            if probe_health_endpoint(target_url, account_label=f"Account {active_idx}"):
+            log.info(f"Health check attempt {attempt}/3 on Account {monitor_idx}...")
+            ok, kind, _ = probe_health_details(target_url, account_label=f"Account {monitor_idx}")
+            if ok:
                 is_healthy = True
-                log.info(f"Account {active_idx} responded healthy on attempt {attempt}.")
+                log.info(f"Account {monitor_idx} responded healthy on attempt {attempt}.")
                 break
             if not marked_watchdog_offline:
-                log.warning(f"Attempt {attempt} failed. Immediately setting ModPanel to OFFLINE while retrying...")
+                log.warning(f"Attempt {attempt} failed (state={kind}). Immediately setting ModPanel to OFFLINE while retrying...")
                 sync_modpanels_from_watchdog(col, is_offline=True)
                 marked_watchdog_offline = True
             if attempt < 3:
@@ -735,17 +795,26 @@ def run_watchdog():
                 time.sleep(15)
 
         if is_healthy:
-            log.info(f"Account {active_idx} is confirmed active and healthy. No failover required.")
+            if monitor_idx != active_idx:
+                log.info(f"Syncing stale active_account_index {active_idx} -> {monitor_idx} in MongoDB.")
+                col.update_one(
+                    {"_id": "cluster_state"},
+                    {"$set": {"active_account_index": monitor_idx, "updated_at": now}}
+                )
+            stopped_dups = enforce_single_active_account(configured, monitor_idx)
+            if stopped_dups:
+                log.info(f"[SingleActive] Duplicate active accounts stopped: {stopped_dups}")
+            log.info(f"Account {monitor_idx} is confirmed active and healthy. No failover required.")
             sync_modpanels_from_watchdog(col, is_offline=False)
             sys.exit(0)
 
-        log.warning(f"CRITICAL: Account {active_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
+        log.warning(f"CRITICAL: Account {monitor_idx} failed all 3 health probe attempts. Commencing Multi-Hop Failover Hunter.")
     else:
         if not configured:
             log.error(f"Missing {domain_key} and no configured Railway accounts found. Cannot execute initial health probe.")
             sync_modpanels_from_watchdog(col, is_offline=True)
             sys.exit(1)
-        log.warning(f"Missing {domain_key} in environment (Akun {active_idx} dihapus/nonaktif). Mengevaluasi akun aktif tersedia: {configured}")
+        log.warning(f"Missing {domain_key} in environment (Akun {monitor_idx} dihapus/nonaktif). Mengevaluasi akun aktif tersedia: {configured}")
 
     rotation_order = state.get("rotation_order")
     if isinstance(rotation_order, list):
@@ -756,8 +825,8 @@ def run_watchdog():
     else:
         clean_order = list(configured)
 
-    if active_idx in clean_order:
-        curr_pos = clean_order.index(active_idx)
+    if monitor_idx in clean_order:
+        curr_pos = clean_order.index(monitor_idx)
         candidate_queue = [clean_order[(curr_pos + offset) % len(clean_order)] for offset in range(1, len(clean_order))]
     else:
         candidate_queue = list(clean_order)
@@ -772,24 +841,33 @@ def run_watchdog():
     triggered_candidates: List[int] = []
     candidate_failure_reasons: Dict[int, str] = {}
 
-    if not norm_active_domain:
+    # Always scan all configured candidates (with retry) before deploying a new server.
+    for recovery_pass in (1, 2):
         for cand_idx in candidate_queue:
             cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
             norm_cand_domain = normalize_domain(cand_domain) if cand_domain else ""
             if not norm_cand_domain:
                 continue
             cand_health_url = f"{norm_cand_domain}/health"
-            log.info(f"[Recovery] Checking if Account {cand_idx} is already online...")
-            if probe_health_endpoint(cand_health_url, timeout=8, account_label=f"Account {cand_idx}"):
-                log.info(f"[Recovery] Account {cand_idx} is already online and healthy! Updating active_account_index.")
+            log.info(f"[Recovery pass {recovery_pass}/2] Checking if Account {cand_idx} is already online...")
+            ok, kind, _ = probe_health_details(cand_health_url, timeout=8, account_label=f"Account {cand_idx}")
+            if ok:
+                log.info(f"[Recovery] Account {cand_idx} is already online and healthy (leader)! Updating active_account_index.")
                 successful_candidate = cand_idx
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
-            if lock_acc == cand_idx and lock_hb_age is not None and lock_hb_age <= 60:
-                log.warning(f"[Recovery] Account {cand_idx} baru heartbeat di MongoDB ({lock_hb_age}s lalu), namun /health gagal. Pastikan secret RAILWAY_DOMAIN_{cand_idx} sesuai dengan domain Railway Account {cand_idx}!")
-        if successful_candidate is None and not marked_watchdog_offline:
-            sync_modpanels_from_watchdog(col, is_offline=True)
-            marked_watchdog_offline = True
+            if kind == "standby":
+                candidate_failure_reasons[cand_idx] = "Standby (bukan leader aktif)"
+            if recovery_pass == 1 and lock_acc == cand_idx and lock_hb_age is not None and lock_hb_age <= 60:
+                log.warning(f"[Recovery] Account {cand_idx} baru heartbeat di MongoDB ({lock_hb_age}s lalu), namun /health gagal (state={kind}). Pastikan secret RAILWAY_DOMAIN_{cand_idx} sesuai dengan domain Railway Account {cand_idx}!")
+        if successful_candidate is not None:
+            break
+        if recovery_pass == 1 and candidate_queue:
+            time.sleep(3)
+
+    if successful_candidate is None and not marked_watchdog_offline:
+        sync_modpanels_from_watchdog(col, is_offline=True)
+        marked_watchdog_offline = True
 
     if successful_candidate is None:
         for cand_idx in candidate_queue:
@@ -804,11 +882,16 @@ def run_watchdog():
             cand_health_url = f"{norm_cand_domain}/health"
             log.info(f"[Hunter] Evaluating Candidate Account {cand_idx}...")
 
-            if probe_health_endpoint(cand_health_url, timeout=5, account_label=f"Account {cand_idx}"):
+            ok_now, kind_now, _ = probe_health_details(cand_health_url, timeout=6, account_label=f"Account {cand_idx}")
+            if ok_now:
                 log.info(f"[Hunter] Candidate Account {cand_idx} is already online and healthy!")
                 successful_candidate = cand_idx
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
+            if kind_now == "standby":
+                log.info(f"[Hunter] Candidate Account {cand_idx} sudah dalam mode standby; lewati deploy baru dan cek kandidat lain.")
+                candidate_failure_reasons[cand_idx] = "Standby (leader lain masih hidup)"
+                continue
 
             log.info(f"[Hunter] Triggering deployment for Candidate Account {cand_idx}...")
             deploy_started = trigger_account_deployment(cand_idx)
@@ -848,18 +931,25 @@ def run_watchdog():
             else:
                 reason = f"Timeout verifikasi 3 menit (Status Railway: {last_railway_status or 'Unreachable'})"
                 candidate_failure_reasons[cand_idx] = reason
-                log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Advancing.")
+                log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Stopping & advancing.")
+                stop_account_deployment(cand_idx)
 
     if successful_candidate is not None:
         accounts_to_stop = set()
         if active_idx != successful_candidate and active_idx in configured_set:
             accounts_to_stop.add(active_idx)
+        if monitor_idx != successful_candidate and monitor_idx in configured_set:
+            accounts_to_stop.add(monitor_idx)
         for cand in triggered_candidates:
             if cand != successful_candidate:
                 accounts_to_stop.add(cand)
 
         for old_acc in sorted(accounts_to_stop):
             stop_account_deployment(old_acc)
+
+        stopped_dups = enforce_single_active_account(configured, successful_candidate, already_stopped=accounts_to_stop)
+        if stopped_dups:
+            log.info(f"[SingleActive] Extra active accounts stopped after failover: {stopped_dups}")
 
         failover_history.append(now)
         col.update_one(
@@ -873,16 +963,17 @@ def run_watchdog():
             }
         )
 
+        prev_label = monitor_idx if monitor_idx != successful_candidate else active_idx
         cand_domain = os.getenv(f"RAILWAY_DOMAIN_{successful_candidate}", "")
         send_discord_webhook(webhook_url, {
             "title": "✅ Railway Failover Berhasil (Terverifikasi)",
             "description": (
-                f"Bot pada **Akun {active_idx}** terdeteksi mati / limit habis.\n"
+                f"Bot pada **Akun {prev_label}** terdeteksi mati / limit habis.\n"
                 f"Sistem otomatis memindahkan operasi dan memverifikasi **Akun {successful_candidate}** kini aktif dan online."
             ),
             "color": 3066993,
             "fields": [
-                {"name": "Akun Sebelumnya (Mati)", "value": f"Akun {active_idx}", "inline": True},
+                {"name": "Akun Sebelumnya (Mati)", "value": f"Akun {prev_label}", "inline": True},
                 {"name": "Akun Aktif Baru", "value": f"Akun {successful_candidate}", "inline": True},
                 {"name": "Domain Aktif", "value": cand_domain, "inline": False},
                 {"name": "Verifikasi /health", "value": "HTTP 200 OK (Bot Online)", "inline": True},
@@ -895,6 +986,8 @@ def run_watchdog():
         sys.exit(0)
 
     log.critical("CRITICAL: All candidate accounts in the cluster failed to deploy or achieve healthy status.")
+    for cand in triggered_candidates:
+        stop_account_deployment(cand)
     if not marked_watchdog_offline:
         sync_modpanels_from_watchdog(col, is_offline=True)
     detail_lines = [f"• **Akun {c}**: {candidate_failure_reasons.get(c, 'Gagal verifikasi')}" for c in candidate_queue]
