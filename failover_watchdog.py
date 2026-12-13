@@ -171,11 +171,9 @@ def _build_watchdog_modpanel_payload(guild_id: str, g_settings: Dict[str, Any], 
     if is_offline:
         status_line = "🔴 **Offline / Maintenance**"
         accent_color = 0xED4245
-        toggle_btn = {"label": "Bot Offline (Set Online)", "style": 4, "emoji": "🔴", "custom_id": "modpanel_toggle_status"}
     else:
         status_line = "🟢 **Online & Berjalan**"
         accent_color = 0x2ECC71
-        toggle_btn = {"label": "Bot Online (Set Offline)", "style": 3, "emoji": "🟢", "custom_id": "modpanel_toggle_status"}
 
     now_wib = datetime.datetime.now(_WIB_TZ).strftime("%d/%m/%Y %H:%M:%S")
     text_body = (
@@ -193,7 +191,7 @@ def _build_watchdog_modpanel_payload(guild_id: str, g_settings: Dict[str, Any], 
         {"type": 14, "spacing": 1, "divider": True},
     ]
 
-    all_buttons = _MODPANEL_STATIC_BUTTONS + [toggle_btn]
+    all_buttons = _MODPANEL_STATIC_BUTTONS
     for idx in range(0, len(all_buttons), 5):
         row_items = []
         for btn in all_buttons[idx:idx + 5]:
