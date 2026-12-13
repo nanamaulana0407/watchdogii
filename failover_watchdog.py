@@ -605,16 +605,17 @@ def stop_account_deployment(account_idx: int) -> bool:
                         if latest and latest.get("id"):
                             dep_id = latest["id"]
                             dep_status = latest.get("status", "")
-                            if dep_status not in ("REMOVED", "FAILED"):
-                                log.info(f"Stopping active deployment (Status: {dep_status}) on Account {account_idx}...")
-                                stop_res = execute_query("mutation ($id: String!) { deploymentStop(id: $id) }", {"id": dep_id})
-                                if stop_res and not stop_res.get("errors"):
-                                    log.info(f"Successfully stopped deployment on Account {account_idx} via deploymentStop.")
-                                    return True
-                                remove_res = execute_query("mutation ($id: String!) { deploymentRemove(id: $id) }", {"id": dep_id})
-                                if remove_res and not remove_res.get("errors"):
-                                    log.info(f"Successfully removed deployment on Account {account_idx} via deploymentRemove.")
-                                    return True
+                            if dep_status in ("REMOVED", "FAILED", "CRASHED", "SLEEPING"):
+                                return True
+                            log.info(f"Stopping active deployment (Status: {dep_status}) on Account {account_idx}...")
+                            stop_res = execute_query("mutation ($id: String!) { deploymentStop(id: $id) }", {"id": dep_id})
+                            if stop_res and not stop_res.get("errors"):
+                                log.info(f"Successfully stopped deployment on Account {account_idx} via deploymentStop.")
+                                return True
+                            remove_res = execute_query("mutation ($id: String!) { deploymentRemove(id: $id) }", {"id": dep_id})
+                            if remove_res and not remove_res.get("errors"):
+                                log.info(f"Successfully removed deployment on Account {account_idx} via deploymentRemove.")
+                                return True
     except Exception as e:
         log.warning(f"Encountered error stopping Account {account_idx} via GraphQL ({type(e).__name__}).")
 
@@ -695,6 +696,40 @@ def get_account_deployment_status(account_idx: int) -> Optional[str]:
     except Exception:
         pass
     return None
+
+def grant_leader_handover(col, target_idx: int, ttl_sec: int = 300):
+    """Release previous leader_lock and grant failover_claim so target_idx acquires leader immediately on boot."""
+    try:
+        now_ts = time.time()
+        col.update_one(
+            {"_id": "cluster_state"},
+            {
+                "$set": {
+                    "leader_lock.last_heartbeat": 0,
+                    "leader_lock.holder_instance_id": None,
+                    "failover_claim": {
+                        "account_index": int(target_idx),
+                        "expires_at": now_ts + ttl_sec,
+                    },
+                    "updated_at": now_ts,
+                }
+            },
+            upsert=True,
+        )
+        log.info(f"[Handover] Granted immediate leader claim in MongoDB to Account {target_idx} (TTL {ttl_sec}s).")
+    except Exception as e:
+        log.warning(f"[Handover] Failed to write failover_claim for Account {target_idx}: {e}")
+
+
+def clear_leader_handover(col):
+    try:
+        col.update_one(
+            {"_id": "cluster_state"},
+            {"$unset": {"failover_claim": ""}},
+        )
+    except Exception:
+        pass
+
 
 def run_watchdog():
     log.info("Starting Railway Multi-Account Failover Watchdog run...")
@@ -802,6 +837,7 @@ def run_watchdog():
             stopped_dups = enforce_single_active_account(configured, monitor_idx)
             if stopped_dups:
                 log.info(f"[SingleActive] Duplicate active accounts stopped: {stopped_dups}")
+            clear_leader_handover(col)
             log.info(f"Account {monitor_idx} is confirmed active and healthy. No failover required.")
             sync_modpanels_from_watchdog(col, is_offline=False)
             sys.exit(0)
@@ -868,6 +904,10 @@ def run_watchdog():
         marked_watchdog_offline = True
 
     if successful_candidate is None:
+        if monitor_idx in configured_set:
+            log.info(f"[Handover] Ensuring dead Account {monitor_idx} is stopped before deploying standby/candidate...")
+            stop_account_deployment(monitor_idx)
+
         for cand_idx in candidate_queue:
             cand_domain = os.getenv(f"RAILWAY_DOMAIN_{cand_idx}")
             cand_token = os.getenv(f"RAILWAY_TOKEN_{cand_idx}")
@@ -887,14 +927,33 @@ def run_watchdog():
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
             if kind_now == "standby":
-                log.info(f"[Hunter] Candidate Account {cand_idx} sudah dalam mode standby; lewati deploy baru dan cek kandidat lain.")
-                candidate_failure_reasons[cand_idx] = "Standby (leader lain masih hidup)"
+                log.info(f"[Hunter] Account {cand_idx} is already online in STANDBY; handing over leader claim and waiting for promotion...")
+                grant_leader_handover(col, cand_idx)
+                promoted = False
+                for promo_attempt in range(1, 5):
+                    time.sleep(8)
+                    ok_promo, kind_promo, _ = probe_health_details(cand_health_url, timeout=8, account_label=f"Account {cand_idx}")
+                    if ok_promo:
+                        log.info(f"[Hunter] Account {cand_idx} promoted to active LEADER on check {promo_attempt}/4!")
+                        promoted = True
+                        break
+                    log.info(f"[Hunter] Account {cand_idx} promotion check {promo_attempt}/4 state={kind_promo}...")
+                if promoted:
+                    successful_candidate = cand_idx
+                    candidate_failure_reasons[cand_idx] = "Online (200 OK)"
+                    break
+                log.warning(f"[Hunter] Standby Account {cand_idx} did not promote to leader. Stopping & advancing...")
+                clear_leader_handover(col)
+                stop_account_deployment(cand_idx)
+                candidate_failure_reasons[cand_idx] = "Standby gagal promosi menjadi leader"
                 continue
 
+            grant_leader_handover(col, cand_idx)
             log.info(f"[Hunter] Triggering deployment for Candidate Account {cand_idx}...")
             deploy_started = trigger_account_deployment(cand_idx)
             if not deploy_started:
                 log.warning(f"[Hunter] Deployment failed to trigger for Candidate Account {cand_idx}. Skipping to next candidate.")
+                clear_leader_handover(col)
                 candidate_failure_reasons[cand_idx] = "Gagal memicu deployment (Limit saldo atau otentikasi)"
                 continue
             triggered_candidates.append(cand_idx)
@@ -904,20 +963,27 @@ def run_watchdog():
 
             verified = False
             last_railway_status = None
-            for poll_attempt in range(1, 16):
-                log.info(f"[Hunter] Verification probe {poll_attempt}/15 for Account {cand_idx}...")
-                if probe_health_endpoint(cand_health_url, timeout=8, account_label=f"Account {cand_idx}"):
+            max_polls = 24
+            for poll_attempt in range(1, max_polls + 1):
+                log.info(f"[Hunter] Verification probe {poll_attempt}/{max_polls} for Account {cand_idx}...")
+                ok_poll, kind_poll, _ = probe_health_details(cand_health_url, timeout=8, account_label=f"Account {cand_idx}")
+                if ok_poll:
                     verified = True
-                    log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY on attempt {poll_attempt}!")
+                    log.info(f"[Hunter] Candidate Account {cand_idx} VERIFIED HEALTHY (LEADER) on attempt {poll_attempt}!")
                     break
+                if kind_poll == "standby":
+                    grant_leader_handover(col, cand_idx)
 
-                if poll_attempt % 3 == 0 or poll_attempt >= 10:
+                if poll_attempt % 3 == 0 or poll_attempt >= 12:
                     current_status = get_account_deployment_status(cand_idx)
                     if current_status:
                         last_railway_status = current_status
                         log.info(f"[Hunter] Account {cand_idx} Railway deployment status: {current_status}")
                         if current_status in ("FAILED", "CRASHED"):
                             log.warning(f"[Hunter] Account {cand_idx} deployment reported {current_status}. Menghentikan polling kandidat ini.")
+                            break
+                        if poll_attempt >= 15 and current_status not in _ACTIVE_RAILWAY_STATUSES and kind_poll != "standby":
+                            log.warning(f"[Hunter] Account {cand_idx} status is {current_status}; stopping poll early.")
                             break
 
                 time.sleep(10)
@@ -927,9 +993,10 @@ def run_watchdog():
                 candidate_failure_reasons[cand_idx] = "Online (200 OK)"
                 break
             else:
-                reason = f"Timeout verifikasi 3 menit (Status Railway: {last_railway_status or 'Unreachable'})"
+                reason = f"Timeout verifikasi (Status Railway: {last_railway_status or 'Unreachable'})"
                 candidate_failure_reasons[cand_idx] = reason
                 log.warning(f"[Hunter] Candidate Account {cand_idx} did not respond healthy within verification window ({reason}). Stopping & advancing.")
+                clear_leader_handover(col)
                 stop_account_deployment(cand_idx)
 
     if successful_candidate is not None:
@@ -957,7 +1024,8 @@ def run_watchdog():
                     "active_account_index": successful_candidate,
                     "failover_history": failover_history[-20:],
                     "updated_at": now
-                }
+                },
+                "$unset": {"failover_claim": ""},
             }
         )
 
