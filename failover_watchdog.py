@@ -753,11 +753,10 @@ def run_watchdog():
         col.insert_one(state)
 
     webhook_url = os.getenv("DISCORD_FAILOVER_WEBHOOK") or os.getenv("BACKUP_WEBHOOK_URL")
-    event_name = os.getenv("GITHUB_EVENT_NAME", "")
     force_reset = os.getenv("RESET_CIRCUIT_BREAKER", "").lower() in ("true", "1")
 
-    if event_name == "workflow_dispatch" or force_reset:
-        log.info("Manual workflow dispatch detected. Auto-unlocking Circuit Breaker and resetting failover history.")
+    if force_reset:
+        log.info("Explicit reset_circuit_breaker=true detected. Unlocking Circuit Breaker and resetting failover history.")
         col.update_one(
             {"_id": "cluster_state"},
             {"$set": {"circuit_breaker_locked": False, "failover_history": [], "updated_at": now}}
@@ -769,7 +768,7 @@ def run_watchdog():
         log.critical("Cluster Circuit Breaker is active. Automated failover locked. Aborting.")
         send_discord_webhook(webhook_url, {
             "title": "🚨 Emergency Circuit Breaker Active",
-            "description": "Cluster rotasi saat ini terkunci (ROTATION_LOCKED). Jalankan workflow manual (workflow_dispatch) untuk membuka kunci.",
+            "description": "Cluster rotasi saat ini terkunci (ROTATION_LOCKED). Jalankan workflow manual (workflow_dispatch) dengan opsi `reset_circuit_breaker = true` untuk membuka kunci.",
             "color": 15158332,
             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()
         })

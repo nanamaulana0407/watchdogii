@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
+    inputs:
+      reset_circuit_breaker:
+        description: 'Reset Circuit Breaker & failover history (centang saat buka kunci manual)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: railway-failover-watchdog
@@ -51,5 +57,6 @@ jobs:
           WATCHDOG_DIAG_TOKEN: ${{ secrets.WATCHDOG_DIAG_TOKEN }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          RESET_CIRCUIT_BREAKER: ${{ inputs.reset_circuit_breaker == true }}
         run: |
           python failover_watchdog.py
